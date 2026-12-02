@@ -6,7 +6,8 @@ namespace SpecsPanel;
 internal sealed class MetricCard : Control
 {
     private const double HistorySeconds = 60;
-    private const double TransitionMilliseconds = 450;
+    private const double ChartTransitionMilliseconds = 450;
+    private const double ReadingTransitionMilliseconds = 950;
     private static readonly Color TextColor = Color.FromArgb(237, 245, 255);
     private static readonly Color Subtle = Color.FromArgb(163, 180, 202);
     private readonly Color accent;
@@ -19,6 +20,7 @@ internal sealed class MetricCard : Control
     private string detail = "—";
     private float? value;
     private float transitionFrom;
+    private float chartTransitionFrom;
     private long transitionStarted;
     private long previousSampleTime;
     private (double Min, double Max) previousRange;
@@ -41,7 +43,7 @@ internal sealed class MetricCard : Control
             animationTimer = new() { Interval = 16 };
             animationTimer.Tick += (_, _) =>
             {
-                if (TransitionProgress() >= 1)
+                if (TransitionProgress(ReadingTransitionMilliseconds) >= 1)
                     animationTimer.Stop();
                 Invalidate();
             };
@@ -53,12 +55,13 @@ internal sealed class MetricCard : Control
         var now = Stopwatch.GetTimestamp();
         if (animationTimer is not null)
         {
-            var progress = TransitionProgress();
-            var current = DisplayedValue(progress);
+            var progress = TransitionProgress(ChartTransitionMilliseconds);
+            var current = DisplayedValue(TransitionProgress(ReadingTransitionMilliseconds), transitionFrom);
             if (device == deviceName && current is float from && next is float to &&
                 float.IsFinite(from) && float.IsFinite(to))
             {
                 previousRange = ChartRange(progress);
+                chartTransitionFrom = DisplayedValue(progress, chartTransitionFrom) ?? from;
                 transitionFrom = from;
                 transitionStarted = now;
                 previousSampleTime = history.Last().Timestamp;
@@ -118,19 +121,19 @@ internal sealed class MetricCard : Control
     private void InvalidateChart(RectangleF chart) =>
         Invalidate(Rectangle.Ceiling(RectangleF.Inflate(chart, 10, 10)));
 
-    private double TransitionProgress()
+    private double TransitionProgress(double durationMilliseconds)
     {
         if (animationTimer?.Enabled != true)
             return 1;
 
         var elapsed = Stopwatch.GetElapsedTime(transitionStarted).TotalMilliseconds;
-        var progress = Math.Min(elapsed / TransitionMilliseconds, 1);
+        var progress = Math.Min(elapsed / durationMilliseconds, 1);
         return progress * progress * (3 - 2 * progress);
     }
 
-    private float? DisplayedValue(double progress) =>
+    private float? DisplayedValue(double progress, float from) =>
         progress < 1 && value is float target
-            ? transitionFrom + (target - transitionFrom) * (float)progress
+            ? from + (target - from) * (float)progress
             : value;
 
     public void SetTemperaturePreview(float? simulatedTemperature)
@@ -186,8 +189,8 @@ internal sealed class MetricCard : Control
             TemperatureAlert.Critical => Color.FromArgb(255, 73, 98),
             _ => TextColor
         };
-        var progress = TransitionProgress();
-        var displayedValue = DisplayedValue(progress);
+        var progress = TransitionProgress(ChartTransitionMilliseconds);
+        var displayedValue = DisplayedValue(TransitionProgress(ReadingTransitionMilliseconds), transitionFrom);
         DrawText(canvas, (previewTemperature ?? displayedValue) is float measurement ? $"{measurement:0.#} {unit}" : "—", readingColor,
             46 * scale, FontStyle.Bold, new(pad, 106 * scale, bodyWidth, 65 * scale));
         DrawText(canvas, detail, accent, 12 * scale, FontStyle.Regular,
@@ -196,13 +199,13 @@ internal sealed class MetricCard : Control
         var chart = ChartBounds(scale);
         if (chart.Height > 8)
         {
-            DrawHistory(canvas, chart, scale, progress, displayedValue);
+            DrawHistory(canvas, chart, scale, progress, DisplayedValue(progress, chartTransitionFrom));
             DrawText(canvas, "LAST 60 SECONDS", Subtle, 10.5f * scale, FontStyle.Bold,
                 new(pad, chart.Bottom + 10 * scale, bodyWidth, 20 * scale));
         }
     }
 
-    private static GraphicsPath CardOutline(float width, float height, float corner)
+    internal static GraphicsPath CardOutline(float width, float height, float corner)
     {
         var path = new GraphicsPath();
         PointF[] points = [new(0, 0), new(width - corner, 0), new(width, corner),

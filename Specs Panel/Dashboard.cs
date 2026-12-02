@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Drawing.Drawing2D;
 
 namespace SpecsPanel;
 
@@ -9,6 +10,8 @@ internal sealed class Dashboard : Form
     private static readonly Color Ink = Color.FromArgb(237, 245, 255);
     private static readonly Color Muted = Color.FromArgb(163, 180, 202);
     private static readonly Color Accent = Color.FromArgb(99, 241, 209);
+    private static readonly Color GpuAccent = Color.FromArgb(109, 184, 255);
+    private static readonly Color RamAccent = Color.FromArgb(187, 155, 255);
     private readonly Label status = new() { Dock = DockStyle.Fill, ForeColor = Muted, TextAlign = ContentAlignment.MiddleLeft };
     private readonly Label clock = new() { AutoSize = true, ForeColor = Accent, AccessibleName = "Local time" };
     private readonly ThermalFrame thermalFrame = new();
@@ -18,8 +21,8 @@ internal sealed class Dashboard : Form
     private readonly ToolStripMenuItem temperatureTest = new("Test Temperature Alert");
     private Screen? selectedDisplay;
     private readonly Button fullscreen = new() { Text = "Fullscreen", AutoSize = true, FlatStyle = FlatStyle.Flat };
-    private readonly DataGridView details = new();
-    private readonly DataGridView processes = new();
+    private readonly DataGridView details = new DashboardGrid();
+    private readonly DataGridView processes = new DashboardGrid();
     private readonly Panel[] pages = [new(), new(), new()];
     private readonly Button[] navigation = new Button[3];
     private int selectedPage;
@@ -38,10 +41,11 @@ internal sealed class Dashboard : Form
     private ReleaseUpdate.Manifest? offeredUpdate;
     private string? pawnIoInstaller;
     private readonly MetricCard cpu = new("CPU", "°C", Accent);
-    private readonly MetricCard gpu = new("GPU", "°C", Color.FromArgb(109, 184, 255));
-    private readonly MetricCard ram = new("RAM", "%", Color.FromArgb(187, 155, 255));
+    private readonly MetricCard gpu = new("GPU", "°C", GpuAccent);
+    private readonly MetricCard ram = new("RAM", "%", RamAccent);
     private readonly HardwareReader reader = new();
-    private readonly System.Windows.Forms.Timer timer = new() { Interval = 1500 };
+    private readonly System.Windows.Forms.Timer metricsTimer = new() { Interval = 750 };
+    private readonly System.Windows.Forms.Timer processTimer = new() { Interval = 1500 };
     private readonly System.Windows.Forms.Timer visualTimer = new() { Interval = 250 };
     private TemperatureAlert cpuAlert;
     private TemperatureAlert gpuAlert;
@@ -105,8 +109,7 @@ internal sealed class Dashboard : Form
         cards.Controls.Add(ram, 2, 0);
         specs.Controls.Add(cards, 0, 0);
 
-        ConfigureGrid(details, ("Group", 17), ("Device", 33), ("Sensor", 32), ("Reading", 18));
-        pages[2].Controls.Add(details);
+        ConfigureSensors(pages[2]);
         StyleButton(cpuHelp);
         cpuHelp.Click += (_, _) => OpenCpuHelp();
         specs.Controls.Add(cpuHelp, 0, 1);
@@ -118,7 +121,8 @@ internal sealed class Dashboard : Form
         fullscreen.Click += (_, _) => ToggleFullscreen();
         updateButton.Click += async (_, _) => await InstallReleaseUpdateAsync();
         updateTimer.Tick += async (_, _) => await CheckReleaseUpdateAsync();
-        timer.Tick += async (_, _) => await RefreshDashboard();
+        metricsTimer.Tick += async (_, _) => await RefreshMetrics();
+        processTimer.Tick += async (_, _) => await RefreshDashboard();
         visualTimer.Tick += (_, _) =>
         {
             UpdateClock();
@@ -132,9 +136,10 @@ internal sealed class Dashboard : Form
             RefreshThermalPresentation();
             UpdateClock();
             visualTimer.Start();
-            timer.Start();
+            metricsTimer.Start();
+            processTimer.Start();
             updateTimer.Start();
-            await Task.WhenAll(RefreshDashboard(), DownloadPawnIoAsync(), CheckReleaseUpdateAsync());
+            await Task.WhenAll(RefreshDashboard(), RefreshMetrics(), DownloadPawnIoAsync(), CheckReleaseUpdateAsync());
         };
         FormClosed += (_, _) =>
         {
@@ -144,7 +149,8 @@ internal sealed class Dashboard : Form
             releaseUpdate.Dispose();
             pawnIoDownload.Cancel();
             pawnIoDownload.Dispose();
-            timer.Dispose();
+            metricsTimer.Dispose();
+            processTimer.Dispose();
             if (!reading)
                 reader.Dispose();
         };
@@ -244,43 +250,137 @@ internal sealed class Dashboard : Form
         }
     }
 
-    private static void ConfigureGrid(DataGridView grid, params (string Name, int Width)[] columns)
+    private static TableLayoutPanel CreateTableCard(Panel page, string title, Color accent, Control? toolbar = null)
+    {
+        var card = new TableCard(accent) { Dock = DockStyle.Fill, Padding = new Padding(15, 13, 15, 13) };
+        page.Controls.Add(card);
+        var content = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
+        content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        card.Controls.Add(content);
+
+        var header = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2, RowCount = 1,
+            Margin = new Padding(0, 0, 0, 10)
+        };
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        var heading = new Label
+        {
+            Text = title, AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = accent,
+            Font = new Font("Bahnschrift", 15, FontStyle.Bold), Margin = new Padding(0, 3, 0, 3)
+        };
+        heading.Disposed += (_, _) => heading.Font.Dispose();
+        header.Controls.Add(heading, 0, 0);
+        if (toolbar is not null)
+            header.Controls.Add(toolbar, 1, 0);
+        content.Controls.Add(header, 0, 0);
+        return content;
+    }
+
+    private sealed class TableCard(Color accent) : Panel
+    {
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            base.OnPaintBackground(e);
+            if (Width < 2 || Height < 2)
+                return;
+
+            var canvas = e.Graphics;
+            canvas.SmoothingMode = SmoothingMode.AntiAlias;
+            var scale = DeviceDpi / 96f;
+            using var outline = MetricCard.CardOutline(Width - 1f, Height - 1f, 16 * scale);
+            using var fill = new LinearGradientBrush(ClientRectangle, Color.FromArgb(22, 35, 52),
+                Color.FromArgb(10, 17, 29), 70f);
+            using var border = new Pen(Color.FromArgb(100, accent));
+            using var highlight = new Pen(accent, 2 * scale);
+            canvas.FillPath(fill, outline);
+            canvas.DrawPath(border, outline);
+            canvas.DrawLine(highlight, 15 * scale, 2 * scale, 62 * scale, 2 * scale);
+        }
+    }
+
+    private sealed class DashboardGrid : DataGridView
+    {
+        public DashboardGrid() => DoubleBuffered = true;
+    }
+
+    private static void ConfigureGrid(DataGridView grid, Color accent, params (string Name, int Width, bool Numeric)[] columns)
     {
         grid.Dock = DockStyle.Fill;
+        grid.Margin = Padding.Empty;
         grid.ReadOnly = true;
         grid.AllowUserToAddRows = false;
         grid.AllowUserToDeleteRows = false;
         grid.RowHeadersVisible = false;
         grid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
-        grid.BackgroundColor = Surface;
+        grid.BackgroundColor = Color.FromArgb(11, 19, 31);
         grid.BorderStyle = BorderStyle.None;
-        grid.GridColor = Background;
+        grid.GridColor = Color.FromArgb(26, 40, 58);
         grid.CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
         grid.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
         grid.EnableHeadersVisualStyles = false;
-        grid.ColumnHeadersDefaultCellStyle.BackColor = Surface;
-        grid.ColumnHeadersDefaultCellStyle.ForeColor = Accent;
-        grid.DefaultCellStyle.BackColor = Background;
+        grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
+        grid.ColumnHeadersHeight = 38;
+        grid.ColumnHeadersDefaultCellStyle.BackColor = Color.FromArgb(28, 43, 62);
+        grid.ColumnHeadersDefaultCellStyle.ForeColor = Muted;
+        grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = grid.ColumnHeadersDefaultCellStyle.BackColor;
+        grid.ColumnHeadersDefaultCellStyle.SelectionForeColor = accent;
+        grid.ColumnHeadersDefaultCellStyle.Padding = new Padding(10, 0, 10, 0);
+        grid.DefaultCellStyle.BackColor = grid.BackgroundColor;
         grid.DefaultCellStyle.ForeColor = Ink;
         grid.DefaultCellStyle.SelectionBackColor = Color.FromArgb(25, 61, 69);
         grid.DefaultCellStyle.SelectionForeColor = Ink;
-        grid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(13, 22, 35);
-        grid.RowTemplate.Height = 30;
-        foreach (var (name, width) in columns)
-            grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = name, FillWeight = width, SortMode = DataGridViewColumnSortMode.NotSortable });
+        grid.DefaultCellStyle.Padding = new Padding(10, 0, 10, 0);
+        grid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(16, 26, 41);
+        grid.RowTemplate.Height = 34;
+        grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+        grid.MultiSelect = false;
+        foreach (var (name, width, numeric) in columns)
+        {
+            var column = new DataGridViewTextBoxColumn
+            {
+                HeaderText = name, FillWeight = width, SortMode = DataGridViewColumnSortMode.NotSortable
+            };
+            if (numeric)
+            {
+                column.DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
+                column.HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleRight;
+            }
+            grid.Columns.Add(column);
+        }
+    }
+
+    private void ConfigureSensors(Panel page)
+    {
+        var panel = CreateTableCard(page, "Sensors", GpuAccent);
+        ConfigureGrid(details, GpuAccent, ("Group", 17, false), ("Device", 29, false),
+            ("Sensor", 35, false), ("Reading", 19, true));
+        details.Columns[3].DefaultCellStyle.ForeColor = GpuAccent;
+        details.CellFormatting += (_, args) =>
+        {
+            if (args.ColumnIndex == 0)
+                args.CellStyle!.ForeColor = args.Value switch
+                {
+                    "CPU" => Accent,
+                    "GPU" => GpuAccent,
+                    "RAM" => RamAccent,
+                    _ => Muted
+                };
+        };
+        panel.Controls.Add(details, 0, 1);
     }
 
     private void ConfigureProcesses(Panel page)
     {
-        var panel = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
-        panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
-        page.Controls.Add(panel);
-
-        var filter = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true };
-        filter.Controls.Add(new Label { Text = "Sort by", AutoSize = true, Margin = new Padding(4, 6, 8, 4) });
+        var filter = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty };
+        filter.Controls.Add(new Label { Text = "Sort by", ForeColor = Muted, AutoSize = true, Margin = new Padding(0, 8, 8, 0) });
+        processSort.MinimumSize = new Size(100, 0);
+        processSort.Margin = Padding.Empty;
         filter.Controls.Add(processSort);
+        var panel = CreateTableCard(page, "Processes", Accent, filter);
         StyleButton(processSort);
         ConfigureMenu(processSortMenu);
         processSort.AccessibleName = "Sort processes by";
@@ -298,14 +398,19 @@ internal sealed class Dashboard : Form
             processSortMenu.MinimumSize = new Size(processSort.Width, 0);
             processSortMenu.Show(processSort, new Point(0, processSort.Height));
         };
-        panel.Controls.Add(filter, 0, 0);
-        ConfigureGrid(processes, ("Process", 44), ("PID", 12), ("CPU (%)", 14), ("RAM (MiB)", 15), ("I/O (MiB/s)", 15));
+        ConfigureGrid(processes, Accent, ("Process", 38, false), ("PID", 12, true),
+            ("CPU (%)", 14, true), ("RAM (MiB)", 17, true), ("I/O (MiB/s)", 19, true));
+        processes.Columns[1].DefaultCellStyle.ForeColor = Muted;
+        processes.Columns[2].HeaderCell.Style.ForeColor = Accent;
+        processes.Columns[2].DefaultCellStyle.ForeColor = Accent;
         processes.ColumnHeaderMouseClick += (_, eventArgs) =>
         {
             if (eventArgs.ColumnIndex is >= 2 and <= 4)
                 SelectProcessSort(eventArgs.ColumnIndex - 2);
         };
         panel.Controls.Add(processes, 0, 1);
+        processStatus.AutoSize = true;
+        processStatus.Margin = new Padding(0, 9, 0, 0);
         processStatus.Text = "Collecting process data…";
         panel.Controls.Add(processStatus, 0, 2);
     }
@@ -317,7 +422,7 @@ internal sealed class Dashboard : Form
             Close();
             return;
         }
-        await Task.WhenAll(RefreshMetrics(), RefreshProcesses());
+        await RefreshProcesses();
     }
 
     private async Task RefreshProcesses()
@@ -348,7 +453,13 @@ internal sealed class Dashboard : Form
 
     private void SelectProcessSort(int index)
     {
+        var previousColumn = processes.Columns[processSortIndex + 2];
+        previousColumn.HeaderCell.Style.ForeColor = Muted;
+        previousColumn.DefaultCellStyle.ForeColor = Ink;
         processSortIndex = index;
+        var sortedColumn = processes.Columns[index + 2];
+        sortedColumn.HeaderCell.Style.ForeColor = Accent;
+        sortedColumn.DefaultCellStyle.ForeColor = Accent;
         var label = processSortMenu.Items[index].Text;
         processSort.Text = $"{label}  ▾";
         processSort.AccessibleName = $"Sort processes by {label}";
