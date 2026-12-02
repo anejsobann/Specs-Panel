@@ -6,18 +6,25 @@ namespace SpecsPanel;
 internal sealed class MetricCard : Control
 {
     private const double HistorySeconds = 60;
+    private const double TransitionMilliseconds = 450;
     private static readonly Color TextColor = Color.FromArgb(237, 245, 255);
     private static readonly Color Subtle = Color.FromArgb(163, 180, 202);
     private readonly Color accent;
     private readonly string title;
     private readonly string unit;
     private readonly string readingLabel;
-    private readonly Queue<(long Timestamp, float? Value)> history = new();
+    private readonly Queue<(long Timestamp, DateTime RecordedAt, float? Value)> history = new();
+    private readonly System.Windows.Forms.Timer? animationTimer;
     private string device = "Detecting device…";
     private string detail = "—";
     private float? value;
+    private float transitionFrom;
+    private long transitionStarted;
+    private long previousSampleTime;
+    private (double Min, double Max) previousRange;
     private float? previewTemperature;
     private TemperatureAlert alert;
+    private Point? chartPointer;
 
     public MetricCard(string title, string unit, Color accent)
     {
@@ -29,16 +36,42 @@ internal sealed class MetricCard : Control
         Dock = DockStyle.Fill;
         Margin = new Padding(0, 0, 10, 0);
         SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        if (unit == "°C")
+        {
+            animationTimer = new() { Interval = 16 };
+            animationTimer.Tick += (_, _) =>
+            {
+                if (TransitionProgress() >= 1)
+                    animationTimer.Stop();
+                Invalidate();
+            };
+        }
     }
 
     public void SetReading(float? next, string deviceName, string detailText, TemperatureAlert temperatureAlert = TemperatureAlert.Normal)
     {
         var now = Stopwatch.GetTimestamp();
+        if (animationTimer is not null)
+        {
+            var progress = TransitionProgress();
+            var current = DisplayedValue(progress);
+            if (device == deviceName && current is float from && next is float to &&
+                float.IsFinite(from) && float.IsFinite(to))
+            {
+                previousRange = ChartRange(progress);
+                transitionFrom = from;
+                transitionStarted = now;
+                previousSampleTime = history.Last().Timestamp;
+                animationTimer.Start();
+            }
+            else
+                animationTimer.Stop();
+        }
         if (device != deviceName)
             history.Clear();
         while (history.TryPeek(out var sample) && Stopwatch.GetElapsedTime(sample.Timestamp, now).TotalSeconds > HistorySeconds)
             history.Dequeue();
-        history.Enqueue((now, next));
+        history.Enqueue((now, DateTime.Now, next));
 
         value = next;
         device = deviceName;
@@ -47,6 +80,58 @@ internal sealed class MetricCard : Control
         UpdateAccessibleDescription();
         Invalidate();
     }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+            animationTimer?.Dispose();
+        base.Dispose(disposing);
+    }
+
+    private float CardScale => Math.Clamp(Math.Min(Width / 274f, Height / 365f), .38f, 2.15f);
+
+    private RectangleF ChartBounds(float scale) =>
+        new(19 * scale, 225 * scale, Width - 38 * scale, Height - 266 * scale);
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        var chart = ChartBounds(CardScale);
+        Point? pointer = chart.Height > 8 && chart.Contains(e.X, e.Y) ? e.Location : null;
+        if (chartPointer == pointer)
+            return;
+
+        chartPointer = pointer;
+        InvalidateChart(chart);
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        if (chartPointer is null)
+            return;
+
+        chartPointer = null;
+        InvalidateChart(ChartBounds(CardScale));
+    }
+
+    private void InvalidateChart(RectangleF chart) =>
+        Invalidate(Rectangle.Ceiling(RectangleF.Inflate(chart, 10, 10)));
+
+    private double TransitionProgress()
+    {
+        if (animationTimer?.Enabled != true)
+            return 1;
+
+        var elapsed = Stopwatch.GetElapsedTime(transitionStarted).TotalMilliseconds;
+        var progress = Math.Min(elapsed / TransitionMilliseconds, 1);
+        return progress * progress * (3 - 2 * progress);
+    }
+
+    private float? DisplayedValue(double progress) =>
+        progress < 1 && value is float target
+            ? transitionFrom + (target - transitionFrom) * (float)progress
+            : value;
 
     public void SetTemperaturePreview(float? simulatedTemperature)
     {
@@ -77,7 +162,7 @@ internal sealed class MetricCard : Control
 
         var canvas = e.Graphics;
         canvas.SmoothingMode = SmoothingMode.AntiAlias;
-        var scale = Math.Clamp(Math.Min(Width / 274f, Height / 365f), .38f, 2.15f);
+        var scale = CardScale;
         float pad = 19 * scale;
         float bodyWidth = Width - 2 * pad;
         using var outline = CardOutline(Width - 1f, Height - 1f, 16 * scale);
@@ -101,18 +186,19 @@ internal sealed class MetricCard : Control
             TemperatureAlert.Critical => Color.FromArgb(255, 73, 98),
             _ => TextColor
         };
-        DrawText(canvas, (previewTemperature ?? value) is float measurement ? $"{measurement:0.#} {unit}" : "—", readingColor,
+        var progress = TransitionProgress();
+        var displayedValue = DisplayedValue(progress);
+        DrawText(canvas, (previewTemperature ?? displayedValue) is float measurement ? $"{measurement:0.#} {unit}" : "—", readingColor,
             46 * scale, FontStyle.Bold, new(pad, 106 * scale, bodyWidth, 65 * scale));
         DrawText(canvas, detail, accent, 12 * scale, FontStyle.Regular,
             new(pad, 173 * scale, bodyWidth, 25 * scale));
 
-        float plotTop = 225 * scale;
-        float plotBottom = Height - 41 * scale;
-        if (plotBottom > plotTop + 8)
+        var chart = ChartBounds(scale);
+        if (chart.Height > 8)
         {
-            DrawHistory(canvas, new(pad, plotTop, bodyWidth, plotBottom - plotTop), scale);
+            DrawHistory(canvas, chart, scale, progress, displayedValue);
             DrawText(canvas, "LAST 60 SECONDS", Subtle, 10.5f * scale, FontStyle.Bold,
-                new(pad, plotBottom + 10 * scale, bodyWidth, 20 * scale));
+                new(pad, chart.Bottom + 10 * scale, bodyWidth, 20 * scale));
         }
     }
 
@@ -125,7 +211,7 @@ internal sealed class MetricCard : Control
         return path;
     }
 
-    private void DrawHistory(Graphics canvas, RectangleF chart, float scale)
+    private void DrawHistory(Graphics canvas, RectangleF chart, float scale, double progress, float? displayedValue)
     {
         using var well = new SolidBrush(Color.FromArgb(83, 5, 11, 22));
         using var grid = new Pen(Color.FromArgb(54, 129, 152, 179));
@@ -143,29 +229,101 @@ internal sealed class MetricCard : Control
             canvas.DrawLine(grid, x, chart.Top, x, chart.Bottom);
         }
 
-        if (!history.Any(sample => sample.Value.HasValue))
+        if (history.Count == 0)
             return;
 
-        var highest = history.Max(sample => sample.Value) ?? 0;
-        var lowest = history.Min(sample => sample.Value) ?? 0;
-        var min = unit == "%" ? 0 : Math.Max(0, Math.Floor(lowest / 10 - 1) * 10);
-        var max = unit == "%" ? 100 : Math.Max(min + 30, Math.Ceiling(highest / 10 + 1) * 10);
-        var now = history.Last().Timestamp;
+        var (min, max) = ChartRange(progress);
+        var latestTimestamp = history.Last().Timestamp;
+        var now = progress < 1
+            ? previousSampleTime + (long)((latestTimestamp - previousSampleTime) * progress)
+            : latestTimestamp;
         using var area = new LinearGradientBrush(chart, Color.FromArgb(80, accent), Color.FromArgb(0, accent), 90f);
         var segment = new List<PointF>();
+        var pointer = chartPointer is Point position && chart.Contains(position.X, position.Y) ? position : (Point?)null;
+        var nearestDistance = float.PositiveInfinity;
+        (float X, float? Y, DateTime RecordedAt, float? Value) selected = default;
+        float SampleX(long timestamp)
+        {
+            var fraction = Math.Clamp(1 - Stopwatch.GetElapsedTime(timestamp, now).TotalSeconds / HistorySeconds, 0, 1);
+            return chart.Left + chart.Width * (float)fraction;
+        }
+
         foreach (var sample in history)
         {
-            if (sample.Value is not float pointValue)
+            var isLatest = sample.Timestamp == latestTimestamp;
+            var timestamp = isLatest ? now : sample.Timestamp;
+            var x = SampleX(timestamp);
+            float? y = null;
+            if ((isLatest ? displayedValue : sample.Value) is float pointValue)
+            {
+                var relative = Math.Clamp((pointValue - min) / (max - min), 0, 1);
+                y = chart.Bottom - chart.Height * (float)relative;
+                segment.Add(new(x, y.Value));
+            }
+            else
             {
                 DrawSegment(canvas, segment, chart.Bottom, area, trend, dot);
                 segment.Clear();
-                continue;
             }
-            var fraction = Math.Clamp(1 - Stopwatch.GetElapsedTime(sample.Timestamp, now).TotalSeconds / HistorySeconds, 0, 1);
-            var relative = Math.Clamp((pointValue - min) / (max - min), 0, 1);
-            segment.Add(new(chart.Left + chart.Width * (float)fraction, chart.Bottom - chart.Height * (float)relative));
+
+            if (pointer is Point cursor)
+            {
+                var distance = Math.Abs(cursor.X - x);
+                if (distance <= nearestDistance)
+                {
+                    nearestDistance = distance;
+                    selected = (x, y, sample.RecordedAt, sample.Value);
+                }
+            }
         }
         DrawSegment(canvas, segment, chart.Bottom, area, trend, dot);
+
+        if (pointer is Point hover && hover.X >= SampleX(history.Peek().Timestamp) - 4 * scale)
+            DrawChartHover(canvas, chart, scale, selected.X, selected.Y, selected.RecordedAt, selected.Value);
+    }
+
+    private void DrawChartHover(Graphics canvas, RectangleF chart, float scale, float x, float? y,
+        DateTime recordedAt, float? measurement)
+    {
+        using var guide = new Pen(Color.FromArgb(180, accent));
+        canvas.DrawLine(guide, x, chart.Top, x, chart.Bottom);
+        if (y is float pointY)
+        {
+            var radius = Math.Max(2, 3.5f * scale);
+            using var marker = new SolidBrush(TextColor);
+            canvas.FillEllipse(marker, x - radius, pointY - radius, 2 * radius, 2 * radius);
+        }
+
+        var reading = measurement is float current ? $"{current:0.#} {unit}" : "Unavailable";
+        var label = $"{recordedAt:HH:mm:ss}  ·  {reading}";
+        var fontSize = Math.Max(8, 12 * scale);
+        using var font = new Font("Bahnschrift", fontSize, FontStyle.Bold, GraphicsUnit.Pixel);
+        var textSize = TextRenderer.MeasureText(label, font, Size.Empty,
+            TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+        var padding = Math.Max(3, 5 * scale);
+        var width = Math.Min(chart.Width, textSize.Width + 2 * padding);
+        var height = Math.Min(chart.Height, textSize.Height + 2 * padding);
+        var left = x + padding + width <= chart.Right ? x + padding : x - padding - width;
+        var bounds = new RectangleF(Math.Clamp(left, chart.Left, chart.Left + (chart.Width - width)), chart.Top, width, height);
+        using var background = new SolidBrush(Color.FromArgb(10, 17, 29));
+        canvas.FillRectangle(background, bounds);
+        bounds.Inflate(-padding, 0);
+        DrawText(canvas, label, TextColor, fontSize, FontStyle.Bold, bounds);
+    }
+
+    private (double Min, double Max) ChartRange(double progress)
+    {
+        if (unit == "%")
+            return (0, 100);
+
+        var highest = history.Max(sample => sample.Value) ?? 0;
+        var lowest = history.Min(sample => sample.Value) ?? 0;
+        var min = Math.Max(0, Math.Floor(lowest / 10 - 1) * 10);
+        var max = Math.Max(min + 30, Math.Ceiling(highest / 10 + 1) * 10);
+        return progress < 1
+            ? (previousRange.Min + (min - previousRange.Min) * progress,
+                previousRange.Max + (max - previousRange.Max) * progress)
+            : (min, max);
     }
 
     private static void DrawSegment(Graphics canvas, List<PointF> points, float baseline, Brush fill, Pen line, Brush dot)
