@@ -4,7 +4,8 @@ using System.Security.Principal;
 
 namespace SpecsPanel;
 
-internal sealed record Metric(string Group, string Device, string Name, float? Value, string Unit);
+internal sealed record Metric(string Group, string Device, string Name, float? Value, string Unit,
+    string DeviceId, ThermalLimit? Limit = null);
 
 internal sealed class HardwareReader : IDisposable
 {
@@ -66,13 +67,13 @@ internal sealed class HardwareReader : IDisposable
             };
 
             if (group is not null)
-                ReadDevice(device, group, device.Name, metrics);
+                ReadDevice(device, group, device.Name, device.Identifier.ToString(), metrics);
         }
 
         return metrics;
     }
 
-    private static void ReadDevice(IHardware device, string group, string name, List<Metric> metrics)
+    private static void ReadDevice(IHardware device, string group, string name, string deviceId, List<Metric> metrics)
     {
         device.Update();
         var count = metrics.Count;
@@ -96,15 +97,34 @@ internal sealed class HardwareReader : IDisposable
                 if (value is float measured && (!float.IsFinite(measured) ||
                     (sensor.SensorType == SensorType.Temperature && group is "CPU" or "GPU" && measured <= 0)))
                     value = null;
-                metrics.Add(new(group, name, sensor.Name, value, unit));
+                var limit = sensor.SensorType == SensorType.Temperature ? ReadThermalLimit(device, sensor, name) : null;
+                metrics.Add(new(group, name, sensor.Name, value, unit, deviceId, limit));
             }
         }
 
         foreach (var child in device.SubHardware)
-            ReadDevice(child, group, name, metrics);
+            ReadDevice(child, group, name, deviceId, metrics);
 
         if (count == metrics.Count)
-            metrics.Add(new(group, name, "No sensors available", null, ""));
+            metrics.Add(new(group, name, "No sensors available", null, "", deviceId));
+    }
+
+    private static ThermalLimit? ReadThermalLimit(IHardware device, ISensor sensor, string name)
+    {
+        if (device.HardwareType == HardwareType.Cpu)
+        {
+            var tjMax = sensor.Parameters.FirstOrDefault(parameter => parameter.Name == "TjMax [°C]")?.Value;
+            if (tjMax is >= 60 and <= 125)
+                return new(tjMax.Value, "CPU TjMax");
+
+            if (sensor.Name is "Core (Tctl/Tdie)" or "Core (Tdie)")
+                return ThermalLimits.AmdCpu(name);
+        }
+
+        if (device.HardwareType == HardwareType.GpuNvidia && sensor.Name == "GPU Core")
+            return ThermalLimits.NvidiaGpu(name);
+
+        return null;
     }
 
     public void Dispose() => computer.Close();

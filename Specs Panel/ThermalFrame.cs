@@ -11,17 +11,18 @@ internal enum TemperatureAlert
 
 internal static class ThermalAlerts
 {
-    private const float WarningThreshold = 80;
-    private const float CriticalThreshold = 88;
+    private const float WarningMargin = 8;
     private const float ClearMargin = 2;
 
-    public static TemperatureAlert Update(float? temperature, TemperatureAlert previous)
+    public static TemperatureAlert Update(float? temperature, ThermalLimit limit, TemperatureAlert previous)
     {
         if (temperature is not float value || !float.IsFinite(value))
             return TemperatureAlert.Normal;
-        if (value >= CriticalThreshold || (previous == TemperatureAlert.Critical && value > CriticalThreshold - ClearMargin))
+        var criticalThreshold = limit.Celsius;
+        var warningThreshold = criticalThreshold - WarningMargin;
+        if (value >= criticalThreshold || (previous == TemperatureAlert.Critical && value > criticalThreshold - ClearMargin))
             return TemperatureAlert.Critical;
-        if (value >= WarningThreshold || (previous != TemperatureAlert.Normal && value > WarningThreshold - ClearMargin))
+        if (value >= warningThreshold || (previous != TemperatureAlert.Normal && value > warningThreshold - ClearMargin))
             return TemperatureAlert.Warning;
         return TemperatureAlert.Normal;
     }

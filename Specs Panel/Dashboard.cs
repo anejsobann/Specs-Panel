@@ -12,6 +12,8 @@ internal sealed class Dashboard : Form
     private static readonly Color Accent = Color.FromArgb(99, 241, 209);
     private static readonly Color GpuAccent = Color.FromArgb(109, 184, 255);
     private static readonly Color RamAccent = Color.FromArgb(187, 155, 255);
+    private static readonly string[] CpuTemperatureNames =
+        ["CPU Package", "Core (Tctl/Tdie)", "Core (Tdie)", "Core (Tctl)", "Core Average", "Core Max"];
     private readonly Label status = new() { Dock = DockStyle.Fill, ForeColor = Muted, TextAlign = ContentAlignment.MiddleLeft };
     private readonly Label clock = new() { AutoSize = true, ForeColor = Accent, AccessibleName = "Local time" };
     private readonly ThermalFrame thermalFrame = new();
@@ -21,8 +23,8 @@ internal sealed class Dashboard : Form
     private readonly ToolStripMenuItem temperatureTest = new("Test Temperature Alert");
     private Screen? selectedDisplay;
     private readonly Button fullscreen = new() { Text = "Fullscreen", AutoSize = true, FlatStyle = FlatStyle.Flat };
-    private readonly DataGridView details = new DashboardGrid();
-    private readonly DataGridView processes = new DashboardGrid();
+    private readonly DashboardGrid details = new();
+    private readonly DashboardGrid processes = new();
     private readonly Panel[] pages = [new(), new(), new()];
     private readonly Button[] navigation = new Button[3];
     private int selectedPage;
@@ -47,9 +49,8 @@ internal sealed class Dashboard : Form
     private readonly System.Windows.Forms.Timer metricsTimer = new() { Interval = 750 };
     private readonly System.Windows.Forms.Timer processTimer = new() { Interval = 1500 };
     private readonly System.Windows.Forms.Timer visualTimer = new() { Interval = 250 };
-    private TemperatureAlert cpuAlert;
-    private TemperatureAlert gpuAlert;
-    private long? temperatureTestStarted;
+    private Dictionary<string, (TemperatureAlert Alert, Metric Reading)> thermalReadings = new();
+    private (long Started, Metric Reading)? temperatureTestRun;
     private string measurementStatus = "Detecting sensors…";
     private Rectangle windowBounds;
     private bool full;
@@ -99,14 +100,16 @@ internal sealed class Dashboard : Form
         specs.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         pages[0].Controls.Add(specs);
 
-        var cards = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty };
+        var cards = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 5, RowCount = 1, Margin = Padding.Empty };
         cards.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        for (var index = 0; index < 3; index++)
-            cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100 / 3f));
-        ram.Margin = Padding.Empty;
+        cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100 / 3f));
+        cards.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 10));
+        cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100 / 3f));
+        cards.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 10));
+        cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100 / 3f));
         cards.Controls.Add(cpu, 0, 0);
-        cards.Controls.Add(gpu, 1, 0);
-        cards.Controls.Add(ram, 2, 0);
+        cards.Controls.Add(gpu, 2, 0);
+        cards.Controls.Add(ram, 4, 0);
         specs.Controls.Add(cards, 0, 0);
 
         ConfigureSensors(pages[2]);
@@ -170,9 +173,14 @@ internal sealed class Dashboard : Form
         ConfigureMenu(titleMenu);
         temperatureTest.ForeColor = Ink;
         temperatureTest.Padding = new Padding(6);
-        temperatureTest.Click += (_, _) => StartTemperatureTest();
+        foreach (var group in new[] { "CPU", "GPU" })
+        {
+            var item = new ToolStripMenuItem($"Test {group} Alert");
+            item.Click += (_, _) => StartTemperatureTest(group);
+            temperatureTest.DropDownItems.Add(item);
+        }
         titleMenu.Items.Add(temperatureTest);
-        titleMenu.Opening += (_, _) => temperatureTest.Enabled = !temperatureTestStarted.HasValue && !HasCriticalTemperature;
+        titleMenu.Opening += (_, _) => temperatureTest.Enabled = !temperatureTestRun.HasValue && !HasCriticalTemperature;
         brand.ContextMenuStrip = titleMenu;
         brand.MouseClick += (_, args) =>
         {
@@ -302,11 +310,6 @@ internal sealed class Dashboard : Form
         }
     }
 
-    private sealed class DashboardGrid : DataGridView
-    {
-        public DashboardGrid() => DoubleBuffered = true;
-    }
-
     private static void ConfigureGrid(DataGridView grid, Color accent, params (string Name, int Width, bool Numeric)[] columns)
     {
         grid.Dock = DockStyle.Fill;
@@ -370,7 +373,7 @@ internal sealed class Dashboard : Form
                     _ => Muted
                 };
         };
-        panel.Controls.Add(details, 0, 1);
+        panel.Controls.Add(details.CreateThemedView(GpuAccent), 0, 1);
     }
 
     private void ConfigureProcesses(Panel page)
@@ -408,7 +411,7 @@ internal sealed class Dashboard : Form
             if (eventArgs.ColumnIndex is >= 2 and <= 4)
                 SelectProcessSort(eventArgs.ColumnIndex - 2);
         };
-        panel.Controls.Add(processes, 0, 1);
+        panel.Controls.Add(processes.CreateThemedView(Accent), 0, 1);
         processStatus.AutoSize = true;
         processStatus.Margin = new Padding(0, 9, 0, 0);
         processStatus.Text = "Collecting process data…";
@@ -796,18 +799,23 @@ internal sealed class Dashboard : Form
         var cpuMetrics = metrics.Where(metric => metric.Group == "CPU").ToArray();
         var gpuMetrics = metrics.Where(metric => metric.Group == "GPU").ToArray();
         var memory = metrics.Where(metric => metric.Group == "RAM" && metric.Device != "Virtual Memory").ToArray();
-        var cpuTemperature = SelectMetric(cpuMetrics, "°C", "CPU Package", "Core (Tctl/Tdie)", "Core (Tdie)", "Core (Tctl)", "Core Average", "Core Max");
+        var cpuTemperature = SelectMetric(cpuMetrics.Where(metric => !IsDistanceToTjMax(metric)), "°C", CpuTemperatureNames);
         var gpuTemperature = SelectMetric(gpuMetrics, "°C", "GPU Core");
+        UpdateThermalReadings(cpuMetrics.Concat(gpuMetrics));
+        if (cpuTemperature is not null)
+            cpuTemperature = thermalReadings[cpuTemperature.DeviceId].Reading;
+        if (gpuTemperature is not null)
+            gpuTemperature = thermalReadings[gpuTemperature.DeviceId].Reading;
         var memoryLoad = SelectMetric(memory, "%", "Memory");
 
         var cpuName = cpuTemperature?.Device ?? cpuMetrics.FirstOrDefault()?.Device ?? "CPU not detected";
         var gpuName = gpuTemperature?.Device ?? gpuMetrics.FirstOrDefault()?.Device ?? "GPU not detected";
-        var cpuLoad = cpuMetrics.FirstOrDefault(metric => metric.Device == cpuName && metric.Name == "CPU Total" && metric.Unit == "%");
-        var gpuLoad = gpuMetrics.FirstOrDefault(metric => metric.Device == gpuName && metric.Name == "GPU Core" && metric.Unit == "%");
-        cpuAlert = ThermalAlerts.Update(cpuTemperature?.Value, cpuAlert);
-        gpuAlert = ThermalAlerts.Update(gpuTemperature?.Value, gpuAlert);
-        cpu.SetReading(cpuTemperature?.Value, cpuName, $"Load  {Format(cpuLoad)}", cpuAlert);
-        gpu.SetReading(gpuTemperature?.Value, gpuName, $"Load  {Format(gpuLoad)}", gpuAlert);
+        var cpuLoad = cpuMetrics.FirstOrDefault(metric => metric.DeviceId == cpuTemperature?.DeviceId &&
+            metric.Name == "CPU Total" && metric.Unit == "%");
+        var gpuLoad = gpuMetrics.FirstOrDefault(metric => metric.DeviceId == gpuTemperature?.DeviceId &&
+            metric.Name == "GPU Core" && metric.Unit == "%");
+        SetTemperatureCard(cpu, cpuTemperature, cpuName, cpuLoad);
+        SetTemperatureCard(gpu, gpuTemperature, gpuName, gpuLoad);
 
         var used = memory.FirstOrDefault(metric => metric.Device == memoryLoad?.Device && metric.Name == "Memory Used" && metric.Unit == "GB")?.Value;
         var free = memory.FirstOrDefault(metric => metric.Device == memoryLoad?.Device && metric.Name == "Memory Available" && metric.Unit == "GB")?.Value;
@@ -816,21 +824,56 @@ internal sealed class Dashboard : Form
         return cpuTemperature is not null;
     }
 
-    private bool HasCriticalTemperature => cpuAlert == TemperatureAlert.Critical || gpuAlert == TemperatureAlert.Critical;
-
-    private void StartTemperatureTest()
+    private void UpdateThermalReadings(IEnumerable<Metric> metrics)
     {
-        if (temperatureTestStarted.HasValue || HasCriticalTemperature)
+        var current = new Dictionary<string, (TemperatureAlert Alert, Metric Reading)>();
+        foreach (var device in metrics.Where(metric => metric.Unit == "°C" && metric.Value.HasValue &&
+            !IsDistanceToTjMax(metric)).GroupBy(metric => metric.DeviceId))
+        {
+            var preferred = device.First().Group == "CPU" ? CpuTemperatureNames : ["GPU Core"];
+            var reading = SelectMetric(device.Where(metric => metric.Limit.HasValue), "°C", preferred)
+                ?? SelectMetric(device, "°C", preferred);
+            if (reading is null)
+                continue;
+
+            var previous = thermalReadings.GetValueOrDefault(device.Key);
+            var alert = ThermalAlerts.Update(reading.Value, reading.Limit ?? ThermalLimit.Fallback,
+                previous.Reading?.Name == reading.Name && previous.Reading.Limit == reading.Limit
+                    ? previous.Alert : TemperatureAlert.Normal);
+            current.Add(device.Key, (alert, reading));
+        }
+        thermalReadings = current;
+    }
+
+    private static bool IsDistanceToTjMax(Metric metric) =>
+        metric.Name.EndsWith("Distance to TjMax", StringComparison.Ordinal);
+
+    private void SetTemperatureCard(MetricCard card, Metric? temperature, string device, Metric? load)
+    {
+        var state = temperature is null ? default : thermalReadings.GetValueOrDefault(temperature.DeviceId);
+        card.SetReading(temperature?.Value, device, $"Load  {Format(load)}", state.Alert);
+    }
+
+    private bool HasCriticalTemperature => thermalReadings.Values.Any(state => state.Alert == TemperatureAlert.Critical);
+
+    private void StartTemperatureTest(string group)
+    {
+        if (temperatureTestRun.HasValue || HasCriticalTemperature)
             return;
-        temperatureTestStarted = Stopwatch.GetTimestamp();
+
+        var knownLimit = thermalReadings.Values.Select(state => state.Reading)
+            .FirstOrDefault(reading => reading.Group == group && reading.Limit.HasValue)?.Limit;
+        var limit = knownLimit ?? new ThermalLimit(90, "simulated limit");
+        var reading = new Metric(group, group, "Simulated temperature", limit.Celsius + 2, "°C", "", limit);
+        temperatureTestRun = (Stopwatch.GetTimestamp(), reading);
         RefreshThermalPresentation();
     }
 
     private void UpdateTemperatureTest()
     {
-        if (temperatureTestStarted is not long start || Stopwatch.GetElapsedTime(start) < TimeSpan.FromSeconds(15))
+        if (temperatureTestRun is not { Started: var start } || Stopwatch.GetElapsedTime(start) < TimeSpan.FromSeconds(15))
             return;
-        temperatureTestStarted = null;
+        temperatureTestRun = null;
         RefreshThermalPresentation();
     }
 
@@ -844,11 +887,12 @@ internal sealed class Dashboard : Form
     {
         var critical = HasCriticalTemperature;
         if (critical)
-            temperatureTestStarted = null;
-        var testing = temperatureTestStarted.HasValue;
-        cpu.SetTemperaturePreview(testing ? 89f : null);
+            temperatureTestRun = null;
+        var sample = temperatureTestRun?.Reading;
+        cpu.SetTemperaturePreview(sample?.Group == "CPU" ? sample.Value : null);
+        gpu.SetTemperaturePreview(sample?.Group == "GPU" ? sample.Value : null);
 
-        var pulsing = critical || testing;
+        var pulsing = critical || sample is not null;
         thermalFrame.SetCritical(pulsing);
         var interval = pulsing ? 50 : 250;
         if (visualTimer.Interval != interval)
@@ -856,16 +900,23 @@ internal sealed class Dashboard : Form
 
         status.ForeColor = pulsing ? Color.FromArgb(255, 116, 126) : Muted;
         status.Text = critical ? CriticalTemperatureMessage()
-            : testing ? "TEST ONLY • SIMULATED CPU TEMPERATURE (89 °C)"
+            : sample is not null ? $"TEST ONLY · {FormatThermalAlert(sample)}"
             : measurementStatus;
     }
 
-    private string CriticalTemperatureMessage() => (cpuAlert, gpuAlert) switch
+    private string CriticalTemperatureMessage() => string.Join("  •  ", thermalReadings.Values
+        .Where(state => state.Alert == TemperatureAlert.Critical)
+        .Select(state => FormatThermalAlert(state.Reading)));
+
+    private static string FormatThermalAlert(Metric reading)
     {
-        (TemperatureAlert.Critical, TemperatureAlert.Critical) => "CRITICAL TEMPERATURE • CPU and GPU",
-        (TemperatureAlert.Critical, _) => "CRITICAL TEMPERATURE • CPU",
-        _ => "CRITICAL TEMPERATURE • GPU"
-    };
+        var limit = reading.Limit ?? ThermalLimit.Fallback;
+        var message = !reading.Limit.HasValue ? "high temperature"
+            : reading.Value > limit.Celsius ? "temperature above thermal limit"
+            : "thermal limit alert";
+        var threshold = reading.Limit.HasValue ? "limit" : "generic threshold";
+        return $"{reading.Group} {message} ({Format(reading)}, {threshold} {limit.Celsius:0.#} °C)";
+    }
 
     private static Metric? SelectMetric(IEnumerable<Metric> options, string unit, params string[] preferredNames)
     {

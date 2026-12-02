@@ -36,7 +36,7 @@ internal sealed class MetricCard : Control
         readingLabel = unit == "%" ? "USAGE" : "TEMPERATURE";
         AccessibleName = title;
         Dock = DockStyle.Fill;
-        Margin = new Padding(0, 0, 10, 0);
+        Margin = Padding.Empty;
         SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         if (unit == "°C")
         {
@@ -91,7 +91,16 @@ internal sealed class MetricCard : Control
         base.Dispose(disposing);
     }
 
-    private float CardScale => Math.Clamp(Math.Min(Width / 274f, Height / 365f), .38f, 2.15f);
+    private float CardScale
+    {
+        get
+        {
+            var width = Parent is TableLayoutPanel row
+                ? row.Controls.OfType<MetricCard>().Min(card => card.Width)
+                : Width;
+            return Math.Clamp(Math.Min(width / 274f, Height / 365f), .38f, 2.15f);
+        }
+    }
 
     private RectangleF ChartBounds(float scale) =>
         new(19 * scale, 225 * scale, Width - 38 * scale, Height - 266 * scale);
