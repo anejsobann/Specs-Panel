@@ -158,10 +158,10 @@ internal sealed class MetricCard : Control
     {
         if (previewTemperature is float simulated)
         {
-            AccessibleDescription = $"Test only, simulated critical temperature {simulated:0.#} {unit}";
+            AccessibleDescription = $"Test only, simulated critical temperature {FormatReading(simulated)}";
             return;
         }
-        AccessibleDescription = $"{device}, {readingLabel.ToLowerInvariant()} {(value is float measurement ? $"{measurement:0.#} {unit}" : "unavailable")}, {detail}";
+        AccessibleDescription = $"{device}, {readingLabel.ToLowerInvariant()} {(value is float measurement ? FormatReading(measurement) : "unavailable")}, {detail}";
         if (alert != TemperatureAlert.Normal)
             AccessibleDescription += alert == TemperatureAlert.Critical ? ", critical temperature" : ", high temperature";
     }
@@ -200,7 +200,7 @@ internal sealed class MetricCard : Control
         };
         var progress = TransitionProgress(ChartTransitionMilliseconds);
         var displayedValue = DisplayedValue(TransitionProgress(ReadingTransitionMilliseconds), transitionFrom);
-        DrawText(canvas, (previewTemperature ?? displayedValue) is float measurement ? $"{measurement:0.#} {unit}" : "—", readingColor,
+        DrawText(canvas, (previewTemperature ?? displayedValue) is float measurement ? FormatReading(measurement) : "—", readingColor,
             46 * scale, FontStyle.Bold, new(pad, 106 * scale, bodyWidth, 65 * scale));
         DrawText(canvas, detail, accent, 12 * scale, FontStyle.Regular,
             new(pad, 173 * scale, bodyWidth, 25 * scale));
@@ -306,7 +306,7 @@ internal sealed class MetricCard : Control
             canvas.FillEllipse(marker, x - radius, pointY - radius, 2 * radius, 2 * radius);
         }
 
-        var reading = measurement is float current ? $"{current:0.#} {unit}" : "Unavailable";
+        var reading = measurement is float current ? FormatReading(current) : "Unavailable";
         var label = $"{recordedAt:HH:mm:ss}  ·  {reading}";
         var fontSize = Math.Max(8, 12 * scale);
         using var font = new Font("Bahnschrift", fontSize, FontStyle.Bold, GraphicsUnit.Pixel);
@@ -322,6 +322,8 @@ internal sealed class MetricCard : Control
         bounds.Inflate(-padding, 0);
         DrawText(canvas, label, TextColor, fontSize, FontStyle.Bold, bounds);
     }
+
+    private string FormatReading(float measurement) => $"{measurement:0} {unit}";
 
     private (double Min, double Max) ChartRange(double progress)
     {

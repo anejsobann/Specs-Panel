@@ -20,6 +20,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
@@ -28,14 +30,16 @@ jobs:
         run: |
           $version = (Get-Content Release-Version.txt -Raw).Trim()
           $baselineDir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'update-baselines')
-          $releases = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | [.tag_name, any(.assets[]; .name == "SpecsPanel-win-x64.json"), any(.assets[]; .name == "SpecsPanel-update-history.json")] | @tsv'
+          $releaseJson = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/releases?per_page=100"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $releasePages = ConvertFrom-Json -InputObject ($releaseJson -join "`n") -NoEnumerate
+          $releases = @($releasePages | ForEach-Object { $_ } | Where-Object { !$_.draft -and !$_.prerelease })
           $history = @{}
           foreach ($release in $releases) {
-              $tag, $hasManifest, $hasHistory = $release -split "`t"
+              $tag = $release.tag_name
               if ($tag -notmatch '^v(\d+\.\d+\.\d+)$' -or [version]$Matches[1] -ge [version]$version) { continue }
               $baselineVersion = $Matches[1]
-              if ($hasHistory -eq 'true') {
+              if ($release.assets.name -contains 'SpecsPanel-update-history.json') {
                   $historyPath = Join-Path $baselineDir.FullName "$tag-history.json"
                   gh release download $tag --pattern SpecsPanel-update-history.json --output $historyPath
                   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -44,7 +48,7 @@ jobs:
                       $history[$entry.Key] = $entry.Value
                   }
               }
-              if ($hasManifest -ne 'true') { continue }
+              if ($release.assets.name -notcontains 'SpecsPanel-win-x64.json') { continue }
               $path = Join-Path $baselineDir.FullName "$tag.json"
               gh release download $tag --pattern SpecsPanel-win-x64.json --output $path
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -58,7 +62,20 @@ jobs:
               $baseline.Value | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $path -Encoding utf8
               $path
           })
-          ./Publish-Release.ps1 -Version $version -PreviousManifests $baselines
+          $fallbackVersions = @(git tag --list | ForEach-Object {
+              if ($_ -match '^v(\d+\.\d+\.\d+)$') {
+                  $candidate = $Matches[1]
+                  if ([version]$candidate -ge [version]'0.3.2' -and [version]$candidate -lt [version]$version -and !$history.ContainsKey($candidate)) {
+                      $candidate
+                  }
+              }
+          })
+          ./Publish-Release.ps1 -Version $version -PreviousManifests $baselines -FallbackUpdateVersions $fallbackVersions
+          foreach ($baseline in @($history.Keys) + $fallbackVersions) {
+              if (!(Test-Path -LiteralPath "Specs Panel/bin/Packages/SpecsPanel-win-x64-from-$baseline.zip" -PathType Leaf)) {
+                  throw "Update package missing for $baseline."
+              }
+          }
           $history | ConvertTo-Json -Depth 6 |
               Set-Content -LiteralPath 'Specs Panel/bin/Packages/SpecsPanel-update-history.json' -Encoding utf8
       - name: Publish GitHub release

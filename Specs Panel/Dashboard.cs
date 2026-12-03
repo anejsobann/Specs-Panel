@@ -494,7 +494,7 @@ internal sealed class Dashboard : Form
             grid.Rows.Add(count - grid.Rows.Count);
     }
 
-    private static string Number(double? value) => value?.ToString("0.0") ?? "—";
+    private static string Number(double? value) => value?.ToString("0") ?? "—";
 
     private string[] ViewArguments() =>
         [selectedPage.ToString(), Screen.FromControl(this).DeviceName, full ? "fullscreen" : "window"];
@@ -819,7 +819,7 @@ internal sealed class Dashboard : Form
 
         var used = memory.FirstOrDefault(metric => metric.Device == memoryLoad?.Device && metric.Name == "Memory Used" && metric.Unit == "GB")?.Value;
         var free = memory.FirstOrDefault(metric => metric.Device == memoryLoad?.Device && metric.Name == "Memory Available" && metric.Unit == "GB")?.Value;
-        var capacity = used.HasValue && free.HasValue ? $"{used:0.#} / {used + free:0.#} GB" : "—";
+        var capacity = used.HasValue && free.HasValue ? $"{used:0} / {used + free:0} GB" : "—";
         ram.SetReading(memoryLoad?.Value, reader.MemoryDescription, $"In use  {capacity}");
         return cpuTemperature is not null;
     }
@@ -915,7 +915,7 @@ internal sealed class Dashboard : Form
             : reading.Value > limit.Celsius ? "temperature above thermal limit"
             : "thermal limit alert";
         var threshold = reading.Limit.HasValue ? "limit" : "generic threshold";
-        return $"{reading.Group} {message} ({Format(reading)}, {threshold} {limit.Celsius:0.#} °C)";
+        return $"{reading.Group} {message} ({Format(reading)}, {threshold} {limit.Celsius:0} °C)";
     }
 
     private static Metric? SelectMetric(IEnumerable<Metric> options, string unit, params string[] preferredNames)
@@ -926,5 +926,5 @@ internal sealed class Dashboard : Form
             ?? available.MaxBy(metric => metric.Value);
     }
 
-    private static string Format(Metric? metric) => metric?.Value is float value ? $"{value:0.#} {metric.Unit}" : "—";
+    private static string Format(Metric? metric) => metric?.Value is float value ? $"{value:0} {metric.Unit}" : "—";
 }

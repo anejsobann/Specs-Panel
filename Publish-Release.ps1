@@ -1,6 +1,7 @@
 param(
     [string]$Version = '0.0.0',
-    [string[]]$PreviousManifests = @()
+    [string[]]$PreviousManifests = @(),
+    [string[]]$FallbackUpdateVersions = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -50,6 +51,25 @@ try {
             $archive.Dispose()
         }
         Move-Item -LiteralPath $pendingDelta -Destination $delta -Force
+    }
+    if ($FallbackUpdateVersions.Count -gt 0) {
+        $fallbackZip = Join-Path $staging 'full-update.zip'
+        $archive = [IO.Compression.ZipFile]::Open($fallbackZip, 'Create')
+        try {
+            foreach ($path in $files.Keys) {
+                [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $archive, (Join-Path $app $path), $path) | Out-Null
+            }
+        } finally {
+            $archive.Dispose()
+        }
+        foreach ($baseline in $FallbackUpdateVersions) {
+            if ($baseline -notmatch '^\d+\.\d+\.\d+$' -or [version]$baseline -ge [version]$Version) {
+                throw "Invalid fallback update version: $baseline."
+            }
+            $destination = Join-Path $releaseDirectory "SpecsPanel-win-x64-from-$baseline.zip"
+            Copy-Item -LiteralPath $fallbackZip -Destination $destination -Force
+        }
     }
     @{ version = $Version; files = $files } | ConvertTo-Json -Depth 4 |
         Set-Content -LiteralPath (Join-Path $releaseDirectory 'SpecsPanel-win-x64.json') -Encoding utf8
