@@ -47,6 +47,7 @@ internal sealed class Dashboard : Form
     private readonly MetricCard ram = new("RAM", "%", RamAccent);
     private readonly HardwareReader reader = new();
     private readonly System.Windows.Forms.Timer metricsTimer = new() { Interval = 750 };
+    private readonly System.Windows.Forms.Timer additionalSensorsTimer = new() { Interval = 5000 };
     private readonly System.Windows.Forms.Timer processTimer = new() { Interval = 1500 };
     private readonly System.Windows.Forms.Timer visualTimer = new() { Interval = 250 };
     private Dictionary<string, (TemperatureAlert Alert, Metric Reading)> thermalReadings = new();
@@ -55,6 +56,9 @@ internal sealed class Dashboard : Form
     private Rectangle windowBounds;
     private bool full;
     private bool reading;
+    private bool readingAdditionalSensors;
+    private List<Metric>? primaryMetrics;
+    private List<Metric> additionalMetrics = [];
     private bool closing;
 
     public Dashboard(string[] args)
@@ -125,6 +129,7 @@ internal sealed class Dashboard : Form
         updateButton.Click += async (_, _) => await InstallReleaseUpdateAsync();
         updateTimer.Tick += async (_, _) => await CheckReleaseUpdateAsync();
         metricsTimer.Tick += async (_, _) => await RefreshMetrics();
+        additionalSensorsTimer.Tick += async (_, _) => await RefreshAdditionalSensors();
         processTimer.Tick += async (_, _) => await RefreshDashboard();
         visualTimer.Tick += (_, _) =>
         {
@@ -140,6 +145,7 @@ internal sealed class Dashboard : Form
             UpdateClock();
             visualTimer.Start();
             metricsTimer.Start();
+            additionalSensorsTimer.Start();
             processTimer.Start();
             updateTimer.Start();
             await Task.WhenAll(RefreshDashboard(), RefreshMetrics(), DownloadPawnIoAsync(), CheckReleaseUpdateAsync());
@@ -153,9 +159,9 @@ internal sealed class Dashboard : Form
             pawnIoDownload.Cancel();
             pawnIoDownload.Dispose();
             metricsTimer.Dispose();
+            additionalSensorsTimer.Dispose();
             processTimer.Dispose();
-            if (!reading)
-                reader.Dispose();
+            DisposeReaderWhenIdle();
         };
         Disposed += (_, _) =>
         {
@@ -255,6 +261,14 @@ internal sealed class Dashboard : Form
             navigation[page].BackColor = active ? Color.FromArgb(17, 48, 51) : Surface;
             navigation[page].FlatAppearance.BorderColor = active ? Accent : Color.FromArgb(55, 73, 96);
             navigation[page].AccessibleDescription = active ? "Selected tab" : "";
+        }
+
+        if (index == 1)
+            RenderProcesses();
+        if (index == 2)
+        {
+            RenderSensors();
+            _ = RefreshAdditionalSensors();
         }
     }
 
@@ -439,7 +453,8 @@ internal sealed class Dashboard : Form
             if (closing)
                 return;
             processUsage = snapshot;
-            RenderProcesses();
+            if (selectedPage == 1)
+                RenderProcesses();
             var countLabel = snapshot.Count == 1 ? "process" : "processes";
             processStatus.Text = $"{snapshot.Count} {countLabel}  •  {DateTime.Now:HH:mm:ss}";
         }
@@ -759,15 +774,17 @@ internal sealed class Dashboard : Form
         reading = true;
         try
         {
-            var metrics = await Task.Run(reader.Read);
+            var metrics = await Task.Run(reader.ReadPrimary);
             if (closing)
                 return;
+            var firstSnapshot = primaryMetrics is null;
+            primaryMetrics = metrics;
             var cpuAvailable = UpdateCards(metrics);
-            SetRowCount(details, metrics.Count);
-            for (var index = 0; index < metrics.Count; index++)
+            if (selectedPage == 2)
             {
-                var metric = metrics[index];
-                details.Rows[index].SetValues(metric.Group, metric.Device, metric.Name, Format(metric));
+                RenderSensors();
+                if (firstSnapshot)
+                    _ = RefreshAdditionalSensors();
             }
             var showCpuHelp = !cpuAvailable && (!HardwareReader.PawnIoInstalled || !HardwareReader.IsAdministrator);
             cpuHelp.Visible = showCpuHelp;
@@ -789,9 +806,51 @@ internal sealed class Dashboard : Form
         finally
         {
             reading = false;
-            if (closing)
-                reader.Dispose();
+            DisposeReaderWhenIdle();
         }
+    }
+
+    private async Task RefreshAdditionalSensors()
+    {
+        if (closing || readingAdditionalSensors || primaryMetrics is null || selectedPage != 2)
+            return;
+
+        readingAdditionalSensors = true;
+        try
+        {
+            var metrics = await Task.Run(reader.ReadAdditional);
+            if (closing)
+                return;
+            additionalMetrics = metrics;
+            if (selectedPage == 2)
+                RenderSensors();
+        }
+        catch (Exception error)
+        {
+            Debug.WriteLine($"Couldn't read additional sensors: {error.Message}");
+        }
+        finally
+        {
+            readingAdditionalSensors = false;
+            DisposeReaderWhenIdle();
+        }
+    }
+
+    private void RenderSensors()
+    {
+        if (primaryMetrics is null)
+            return;
+
+        SetRowCount(details, primaryMetrics.Count + additionalMetrics.Count);
+        var index = 0;
+        foreach (var metric in primaryMetrics.Concat(additionalMetrics))
+            details.Rows[index++].SetValues(metric.Group, metric.Device, metric.Name, Format(metric));
+    }
+
+    private void DisposeReaderWhenIdle()
+    {
+        if (closing && !reading && !readingAdditionalSensors)
+            reader.Dispose();
     }
 
     private bool UpdateCards(List<Metric> metrics)

@@ -22,15 +22,13 @@ internal sealed class HardwareReader : IDisposable
     {
         IsCpuEnabled = true,
         IsGpuEnabled = true,
-        IsMemoryEnabled = true,
-        IsStorageEnabled = true,
-        IsMotherboardEnabled = true
+        IsMemoryEnabled = true
     };
 
     private bool opened;
     public string MemoryDescription { get; private set; } = "Physical memory";
 
-    public List<Metric> Read()
+    public List<Metric> ReadPrimary()
     {
         if (!opened)
         {
@@ -53,9 +51,25 @@ internal sealed class HardwareReader : IDisposable
                 MemoryDescription += $" · {string.Join("/", speeds)} MT/s";
         }
 
+        return ReadDevices(additional: false);
+    }
+
+    // Called after the first primary read, on a separate worker for these device groups.
+    public List<Metric> ReadAdditional()
+    {
+        computer.IsStorageEnabled = true;
+        computer.IsMotherboardEnabled = true;
+        return ReadDevices(additional: true);
+    }
+
+    private List<Metric> ReadDevices(bool additional)
+    {
         var metrics = new List<Metric>();
         foreach (var device in computer.Hardware)
         {
+            if ((device.HardwareType is HardwareType.Storage or HardwareType.Motherboard) != additional)
+                continue;
+
             var group = device.HardwareType switch
             {
                 HardwareType.Cpu => "CPU",
